@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>FoodSense Design Importer</title>
+<style>
+  body {font:14px system-ui,sans-serif;padding:16px;color:#22141a;}
+  h1 {font-size:21px;margin:0 0 12px;}
+  p {line-height:1.55;color:#63535b;}
+  input,button {display:block;margin-top:16px;}
+  button {background:#a31521;color:white;border:0;border-radius:6px;padding:10px 14px;font-weight:650;}
+  button:disabled {opacity:.5;}
+  #status {min-height:2em;}
+</style>
+<h1>Import FoodSense</h1>
+<p>Select <strong>foodsense-design.json</strong> from this folder. The importer adds 18 pages to this design document.</p>
+<input type="file" id="bundle" accept=".json,application/json" aria-label="FoodSense design bundle">
+<button id="import" disabled>Build Editable Pages</button>
+<p id="status" role="status">Choose the FoodSense bundle to continue.</p>
+<script>
+const file = document.getElementById('bundle');
+const button = document.getElementById('import');
+const status = document.getElementById('status');
+file.addEventListener('change', () => {button.disabled = !file.files.length;});
+button.addEventListener('click', async () => {
+  button.disabled = true;
+  try {
+    const data = JSON.parse(await file.files[0].text());
+    if(data.version !== 1 || !Array.isArray(data.screens)) throw new Error('Choose the FoodSense design bundle.');
+    status.textContent = 'Building the design pages…';
+    parent.postMessage({pluginMessage:{type:'import',data}}, '*');
+  } catch (error) {
+    status.textContent = error.message;
+    button.disabled = false;
+  }
+});
+onmessage = event => {
+  const message = event.data.pluginMessage;
+  if(!message) return;
+  status.textContent = message.text;
+  button.disabled = !message.error;
+};
+</script>
+</html>

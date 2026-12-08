@@ -1,0 +1,11 @@
+{
+  "title": "FoodSense | Scan. Order. Dine.",
+  "description": "Manage restaurant operations, QR-based ordering, reservations, kitchen workflows, inventory, staff, billing, and analytics in one platform for restaurant teams and diners.",
+  "robots": {
+    "index": false
+  },
+  "accessibility": {
+    "addBypassLinks": false,
+    "ignoreReducedMotion": false
+  }
+}

@@ -1,0 +1,10 @@
+{
+  "name": "FoodSense Design Importer",
+  "id": "1622875105081848132",
+  "api": "1.0.0",
+  "main": "import.js",
+  "ui": "import.html",
+  "editorType": ["figma"],
+  "documentAccess": "dynamic-page",
+  "networkAccess": {"allowedDomains": ["none"]}
+}

@@ -278,10 +278,12 @@ export function Modal({
   title,
   children,
   close,
+  wide = false,
 }: {
   title: string;
   children: ReactNode;
   close: () => void;
+  wide?: boolean;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const id = useId();
@@ -293,7 +295,7 @@ export function Modal({
   return (
     <dialog
       ref={dialog}
-      className="modal card"
+      className={"modal card" + (wide ? " modal-wide" : "")}
       aria-labelledby={id}
       onCancel={(e) => {
         e.preventDefault();

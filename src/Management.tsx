@@ -1,6 +1,6 @@
 import { useState } from "react";
 import type { FormEvent, ReactNode } from "react";
-import { branches, today } from "./data";
+import { branches, categories, today } from "./data";
 import { useApp } from "./store";
 import type { RecordRow } from "./store";
 import { Badge, Empty, Icon, Modal } from "./ui";
@@ -23,6 +23,19 @@ const select = (name: string, ...options: string[]): Field => ({ name, options }
 const branch = select("Branch", ...branches);
 const active = select("Status", "Active", "Inactive");
 const date = (name: string): Field => ({ name, type: "date" });
+const categoryDescriptions: Record<string, string> = {
+  BBQ: "Flame-grilled house favorites",
+  Rice: "Biryani and rice dishes",
+  Burgers: "Grilled burgers",
+  Pizza: "Oven-baked pizza",
+  Karahi: "Traditional karahi",
+  Snacks: "Small plates and starters",
+  "Fried Items": "Crispy fried dishes and sides",
+  Desserts: "Sweet dishes, cakes and ice cream",
+  Beverages: "Hot and chilled drinks",
+  "Chinese Food": "Chinese dishes and starters",
+  "Chinese Drinks": "Chinese teas and cold drinks",
+};
 const resource = (
   title: string,
   singular: string,
@@ -55,13 +68,7 @@ export const registry: Record<string, Resource> = {
     "Category",
     "grid",
     [...fields("Name", "Description"), active],
-    [
-      ["BBQ", "Flame-grilled house favorites", "Active"],
-      ["Rice", "Biryani and rice dishes", "Active"],
-      ["Burgers", "Grilled burgers", "Active"],
-      ["Pizza", "Oven-baked pizza", "Active"],
-      ["Karahi", "Traditional karahi", "Active"],
-    ],
+    categories.map((name) => [name, categoryDescriptions[name] ?? "", "Active"]),
   ),
   sizes: resource(
     "Food sizes",
@@ -128,7 +135,7 @@ export const registry: Record<string, Resource> = {
     "clock",
     [...fields("Item", "Change", "Unit", "Reference"), date("Date")],
     [],
-    { readonly: true, note: "Stock receipts appear here after a purchase is recorded." },
+    { readonly: true, note: "Purchase receipts and POS stock changes appear here." },
   ),
   staff: resource(
     "Staff management",
@@ -278,6 +285,12 @@ export const registry: Record<string, Resource> = {
     [["Restaurant sales tax", "10", "Active"]],
     { preserve: true },
   ),
+  "pos-settings": resource(
+    "POS settings", "POS settings", "settings",
+    [number("Service %"), select("Deduct stock", "Kitchen", "Paid")],
+    [["0", "Kitchen"]],
+    { preserve: true, note: "Use Tax settings and Discounts for pricing. Update the first row to set the dine-in service charge and stock timing." },
+  ),
   "order-types": resource(
     "Order types",
     "Order type",
@@ -311,6 +324,8 @@ export const registry: Record<string, Resource> = {
       ["Admin", "Manage restaurant modules and staff role assignments"],
       ["Chef", "Read orders and update kitchen preparation"],
       ["Waiter", "Assigned tables, order entry, service and bills"],
+      ["Cashier", "POS orders, checkout, payments, receipts and own register"],
+      ["Manager", "POS reports, refunds and register management"],
       ["Customer", "Own orders, bookings, profile and reviews"],
     ],
     { readonly: true },
@@ -417,14 +432,16 @@ export function RecordManager({ resourceKey }: { resourceKey: string }) {
   const [remove, setRemove] = useState<RecordRow>();
   const [error, setError] = useState("");
   const stock = resourceKey === "stock";
+  const branchOptions = getRows(records, "branches").filter((row) => row.Status === "Active").map((row) => row.Name);
   const rows =
     resourceKey === "sessions" && session
       ? [{ id: "current", Account: session.email, Role: session.role, Started: "This browser" }]
       : getRows(records, resourceKey);
+  const orderedRows = resourceKey === "movements" ? [...rows].sort((a, b) => (b.Date ?? "").localeCompare(a.Date ?? "")) : rows;
   const statusOf = (r: RecordRow) =>
     stock ? (Number(r.Quantity) < Number(r.Minimum) ? "Low stock" : "In stock") : r.Status;
   const statuses = [...new Set(rows.map(statusOf).filter(Boolean))];
-  const results = rows.filter(
+  const results = orderedRows.filter(
     (r) =>
       Object.values(r).some((value) => value.toLowerCase().includes(query.trim().toLowerCase())) &&
       (filter === "All statuses" || statusOf(r) === filter),
@@ -440,9 +457,9 @@ export function RecordManager({ resourceKey }: { resourceKey: string }) {
       Resource: config.title + " · " + item,
       Time: new Date().toLocaleString("en-PK", { timeZone: "Asia/Karachi" }),
     };
-    setRecords({ ...records, [resourceKey]: next, audit: [event, ...getRows(records, "audit")] });
+    return setRecords({ ...records, [resourceKey]: next, audit: [event, ...getRows(records, "audit")] });
   }
-  function save(e: FormEvent<HTMLFormElement>) {
+  async function save(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
     const data = new FormData(e.currentTarget);
     const row: RecordRow = {
@@ -461,24 +478,27 @@ export function RecordManager({ resourceKey }: { resourceKey: string }) {
         (r) =>
           r.id !== row.id &&
           r[first].toLowerCase() === row[first].toLowerCase() &&
-          (resourceKey !== "attendance" || r.Date === row.Date),
+          (resourceKey !== "attendance" || r.Date === row.Date) &&
+          (resourceKey !== "stock" || r.Branch === row.Branch),
       )
     ) {
       setError("A matching record already exists.");
       return;
     }
     if (
-      ["coupons", "discounts", "taxes"].includes(resourceKey) &&
-      Number(row.Discount ?? row.Percent ?? row.Rate) > 100
+      ["coupons", "discounts", "taxes", "pos-settings"].includes(resourceKey) &&
+      (Number(row.Discount ?? row.Percent ?? row.Rate ?? row["Service %"]) > 100 ||
+        Number(row.Discount ?? row.Percent ?? row.Rate ?? row["Service %"]) < 0)
     ) {
       setError("Enter a percentage from 0 to 100.");
       return;
     }
-    saveRows(
+    const saved = await saveRows(
       editor ? rows.map((r) => (r.id === row.id ? row : r)) : [row, ...rows],
       editor ? "Updated" : "Created",
       row[first],
     );
+    if (saved === false) return;
     setEditor(undefined);
     tell(config.singular + " saved.");
   }
@@ -513,7 +533,7 @@ export function RecordManager({ resourceKey }: { resourceKey: string }) {
             ))}
           </select>
         )}
-        {!config.readonly && (
+        {!config.readonly && (resourceKey !== "pos-settings" || rows.length === 0) && (
           <button
             className="btn solid"
             onClick={() => {
@@ -601,12 +621,15 @@ export function RecordManager({ resourceKey }: { resourceKey: string }) {
         >
           <form className="stack" onSubmit={save}>
             <div className="field-grid">
-              {config.fields.map((f) => (
-                <label key={f.name}>
+              {config.fields.map((f) => {
+                const selected = editor?.[f.name];
+                const options = f.name === "Branch" ? [...new Set([...branchOptions, ...(selected ? [selected] : [])])] : f.options;
+                return <label key={f.name}>
                   {f.name}
-                  {f.options ? (
-                    <select name={f.name} defaultValue={editor?.[f.name] ?? f.options[0]}>
-                      {f.options.map((o) => (
+                  {options ? (
+                    <select name={f.name} defaultValue={selected ?? options[0]} required={!f.optional}>
+                      {options.length === 0 && <option value="">No active branches</option>}
+                      {options.map((o) => (
                         <option key={o}>{o}</option>
                       ))}
                     </select>
@@ -620,8 +643,8 @@ export function RecordManager({ resourceKey }: { resourceKey: string }) {
                       defaultValue={editor?.[f.name]}
                     />
                   )}
-                </label>
-              ))}
+                </label>;
+              })}
             </div>
             {error && (
               <p className="form-error" role="alert">

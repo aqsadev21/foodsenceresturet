@@ -6,7 +6,10 @@ service cloud.firestore {
     function grantPath() { return /databases/$(db)/documents/staffAccess/$(request.auth.token.email); }
     function hasRole(role) { return verified() && exists(grantPath()) && role in get(grantPath()).data.roles; }
     function admin() { return hasRole('Admin'); }
-    function team() { return admin() || hasRole('Chef') || hasRole('Waiter'); }
+    function team() { return admin() || hasRole('Chef') || hasRole('Waiter') || hasRole('Manager') || hasRole('Cashier'); }
+    function supervisePOS() { return admin() || hasRole('Manager'); }
+    function registerStaff() { return supervisePOS() || hasRole('Cashier'); }
+    function terminalStaff() { return admin() || hasRole('Cashier') || hasRole('Waiter'); }
     function owns() { return signedIn() && resource.data.ownerUid == request.auth.uid; }
     function ownNew() { return signedIn() && request.resource.data.ownerUid == request.auth.uid; }
     function sameOwner() { return request.resource.data.ownerUid == resource.data.ownerUid; }
@@ -28,7 +31,7 @@ service cloud.firestore {
     }
     function validNewOrder(id) {
       let value = request.resource.data;
-      return (ownNew() && (value.id == id && value.status == 'Pending'))
+      return (!('pos' in value) && !id.matches('POS-.*') && ownNew() && (value.id == id && value.status == 'Pending'))
         && ((value.paid == false && value.billed == false) && lines(value.lines))
         && ((value.history is list && value.history.size() == 1)
           && (value.history[0].status == 'Pending' && text(value.history[0].at, 32)))
@@ -46,7 +49,7 @@ service cloud.firestore {
       allow create, update: if admin() && request.auth.token.email != email
         && request.resource.data.keys().hasOnly(['roles'])
         && request.resource.data.roles is list
-        && request.resource.data.roles.hasOnly(['Admin','Chef','Waiter']);
+        && request.resource.data.roles.hasOnly(['Admin','Chef','Waiter','Manager','Cashier']);
     }
     match /profiles/{uid} {
       allow read: if (signedIn() && request.auth.uid == uid) || admin();
@@ -64,12 +67,24 @@ service cloud.firestore {
       allow write: if admin();
     }
     match /restaurantPrivate/{id} {
-      allow read, write: if admin();
+      allow get: if admin() || (team() && id in ['branches','discounts']);
+      allow list: if admin();
+      allow write: if admin() && !(id in ['stock','movements','purchases']);
+    }
+    match /restaurantPrivate/movements/posEntries/{id} {
+      allow read: if admin();
+    }
+    match /posHeld/{id} {
+      allow read: if terminalStaff() && owns();
+    }
+    match /posRegisters/{id} {
+      allow read: if supervisePOS() || (registerStaff() && owns());
     }
     match /orders/{id} {
       allow read: if owns() || team();
       allow create: if validNewOrder(id);
-      allow update: if sameOwner() && request.resource.data.id == id && (
+      allow update: if !('pos' in resource.data) && !('pos' in request.resource.data)
+        && sameOwner() && request.resource.data.id == id && (
         admin() ||
         (hasRole('Chef') && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status','history'])
           && (stage('Pending','Confirmed') || stage('Confirmed','Preparing') || stage('Preparing','Ready'))) ||

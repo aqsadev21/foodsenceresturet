@@ -3,15 +3,20 @@ import type { FormEvent, ReactNode } from "react";
 import {
   branches,
   categories,
+  categoryLabel,
   configuredTables,
   localTime,
+  matchesMenuCategory,
   money,
   paymentMethods,
   progress,
+  reservationNeeds,
+  reservationOccasions,
+  reservationStatuses,
   today,
   totals,
 } from "./data";
-import type { Dish, Line, Order, OrderType, Reservation } from "./data";
+import type { Dish, Line, Order, OrderType, Reservation, Status } from "./data";
 import { useApp } from "./store";
 import { firebaseMessage, firebaseVerifyEmail } from "./firebase";
 import { categoryIcons, DishCard, PublicPage, PublicHeader } from "./Public";
@@ -28,8 +33,8 @@ export function Catalog({ favoritesOnly = false }: { favoritesOnly?: boolean }) 
   const results = menu.filter(
     (d) =>
       (!favoritesOnly || favorites.includes(d.id)) &&
-      (category === "All dishes" || category === d.category) &&
-      [d.name, d.description, d.category].some((v) =>
+      (category === "All dishes" || matchesMenuCategory(category, d.category)) &&
+      [d.name, d.description, d.category, categoryLabel(d.category)].some((v) =>
         v.toLowerCase().includes(query.trim().toLowerCase()),
       ) &&
       (!max || d.sizes.some((s) => s.price <= Number(max))) &&
@@ -75,7 +80,7 @@ export function Catalog({ favoritesOnly = false }: { favoritesOnly?: boolean }) 
         </select>
       </div>
       <div className="category-row">
-        {["All dishes", ...usedCategories.filter((c) => menu.some((d) => d.category === c))].map(
+        {["All dishes", ...usedCategories.filter((c) => menu.some((d) => matchesMenuCategory(c, d.category)))].map(
           (c) => (
             <button
               key={c}
@@ -84,7 +89,7 @@ export function Catalog({ favoritesOnly = false }: { favoritesOnly?: boolean }) 
               onClick={() => setCategory(c)}
             >
               <Icon name={categoryIcons[c] || "grid"} size={17} />
-              {c}
+              {categoryLabel(c)}
             </button>
           ),
         )}
@@ -186,7 +191,7 @@ export function DishDetails({ dish }: { dish: Dish }) {
     go("/cart");
   }
   return (
-    <PublicPage title={dish.name} description={dish.category}>
+    <PublicPage title={dish.name} description={categoryLabel(dish.category)}>
       <div className="dish-detail">
         <img src={dish.image} alt={dish.name} />
         <div className="card panel stack">
@@ -313,6 +318,20 @@ export function CartPage({ checkout = false }: { checkout?: boolean }) {
   const { tax, discountFor } = usePricing();
   const discount = discountFor(applied);
   const [submitting, setSubmitting] = useState(false);
+  const inspectedCart = cart.map((line) => {
+    const dish = menu.find((entry) => entry.id === line.dishId);
+    const serving = dish?.sizes.find((size) => size.name === line.size);
+    if (!dish?.available || !serving) return { line, available: false, priceChanged: false };
+    return {
+      line: { ...line, name: dish.name, image: dish.image, price: serving.price },
+      available: true,
+      priceChanged: serving.price !== line.price,
+    };
+  });
+  const orderLines = inspectedCart.filter((entry) => entry.available).map((entry) => entry.line);
+  const cartHasUnavailableItems = orderLines.length !== cart.length;
+  const pricesChanged = inspectedCart.some((entry) => entry.priceChanged);
+
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (submitting) return;
@@ -321,8 +340,8 @@ export function CartPage({ checkout = false }: { checkout?: boolean }) {
       setError("An order can include up to 10 different cart entries.");
       return;
     }
-    if (cart.some((line) => !menu.find((d) => d.id === line.dishId)?.available)) {
-      setError("A dish in your cart is unavailable. Remove it and try again.");
+    if (!orderLines.length || cartHasUnavailableItems) {
+      setError("Remove any unavailable items or servings from your cart to continue.");
       return;
     }
     const customer = String(f.get("name")).trim();
@@ -342,6 +361,11 @@ export function CartPage({ checkout = false }: { checkout?: boolean }) {
       setError("Select a valid table.");
       return;
     }
+    const address = type === "Delivery" ? String(f.get("address")).trim() : "";
+    if (type === "Delivery" && !address) {
+      setError("Enter the delivery address.");
+      return;
+    }
     const payment = String(f.get("payment"));
     const order: Order = {
       id,
@@ -351,17 +375,17 @@ export function CartPage({ checkout = false }: { checkout?: boolean }) {
       type,
       created,
       lines: firebase
-        ? cart.map((line) =>
+        ? orderLines.map((line) =>
             line.image.startsWith("data:") ? { ...line, image: "/foodsense-hero.png" } : line,
           )
-        : cart,
+        : orderLines,
       status: "Pending",
       history: [{ status: "Pending", at: created }],
       payment,
       paid: !firebase && payment !== paymentMethods[0],
       billed: false,
       note: String(f.get("note")).trim(),
-      address: type === "Delivery" ? String(f.get("address")).trim() : "",
+      address,
       discount,
       tax,
       coupon: discount ? applied : "",
@@ -467,7 +491,7 @@ export function CartPage({ checkout = false }: { checkout?: boolean }) {
             </form>
           ) : (
             <section className="card panel cart-lines">
-              {cart.map((line) => (
+              {inspectedCart.map(({ line, available }) => (
                 <article key={line.key} className="cart-line">
                   <img src={line.image} alt="" />
                   <div>
@@ -476,6 +500,7 @@ export function CartPage({ checkout = false }: { checkout?: boolean }) {
                       {line.size} · {money(line.price)}
                     </p>
                     {line.note && <small>{line.note}</small>}
+                    {!available && <small className="form-error">This serving is unavailable.</small>}
                   </div>
                   <Quantity
                     value={line.quantity}
@@ -497,14 +522,20 @@ export function CartPage({ checkout = false }: { checkout?: boolean }) {
               </a>
             </section>
           )}
-          <Summary lines={cart} discount={discount} tax={tax}>
+          <Summary lines={orderLines} discount={discount} tax={tax}>
+            {pricesChanged && <p role="status">Your cart shows the latest menu prices.</p>}
+            {cartHasUnavailableItems && (
+              <p className="form-error" role="alert">
+                Remove any unavailable items or servings from your cart to continue.
+              </p>
+            )}
             {checkout ? (
               <>
                 <button
                   className="btn solid"
                   type="submit"
                   form="checkout-form"
-                  disabled={submitting}
+                  disabled={submitting || cartHasUnavailableItems}
                 >
                   Confirm Order <Icon name="check" size={17} />
                 </button>
@@ -559,10 +590,12 @@ export function CartPage({ checkout = false }: { checkout?: boolean }) {
 }
 
 export function OrderTimeline({ order }: { order: Order }) {
-  const current = progress.indexOf(order.status as (typeof progress)[number]);
+  const steps: readonly Status[] = order.status === "Cancelled" ? ["Pending", "Cancelled"]
+    : order.pos ? ["Pending", "Preparing", "Ready", "Completed"] : progress;
+  const current = steps.indexOf(order.status);
   return (
     <ol className="timeline">
-      {(order.status === "Cancelled" ? ["Pending", "Cancelled"] : progress).map((status, i) => {
+      {steps.map((status, i) => {
         const step = order.history.find((h) => h.status === status);
         return (
           <li className={step || i <= current ? "reached" : ""} key={status}>
@@ -683,6 +716,8 @@ export function hasReceipt(id: string) {
 export function OrderPage({ id, invoice = false }: { id: string; invoice?: boolean }) {
   const { orders, account, reviews, setReviews, tell } = useApp();
   const [review, setReview] = useState(false);
+  const [reviewError, setReviewError] = useState("");
+  const [savingReview, setSavingReview] = useState(false);
   const order = orders.find((o) => o.id === id && (hasReceipt(o.id) || account?.email === o.email));
   if (!order)
     return (
@@ -735,7 +770,10 @@ export function OrderPage({ id, invoice = false }: { id: string; invoice?: boole
             </a>
           )}
           {order.status === "Completed" && !reviews.some((r) => r.order === id) && (
-            <button className="btn solid" onClick={() => setReview(true)}>
+            <button className="btn solid" onClick={() => {
+              setReviewError("");
+              setReview(true);
+            }}>
               Leave a Review
             </button>
           )}
@@ -745,20 +783,33 @@ export function OrderPage({ id, invoice = false }: { id: string; invoice?: boole
         <Modal title="Review your order" close={() => setReview(false)}>
           <form
             className="stack"
-            onSubmit={(e) => {
+            onSubmit={async (e) => {
               e.preventDefault();
+              if (savingReview) return;
               const data = new FormData(e.currentTarget);
-              setReviews([
+              const text = String(data.get("text")).trim();
+              if (!text) {
+                setReviewError("Enter a review before submitting.");
+                return;
+              }
+              setReviewError("");
+              setSavingReview(true);
+              const saved = await setReviews([
                 {
                   id: crypto.randomUUID(),
                   order: id,
                   name: order.customer,
                   email: order.email,
                   rating: Number(data.get("rating")),
-                  text: String(data.get("text")).trim(),
+                  text,
                 },
                 ...reviews,
               ]);
+              setSavingReview(false);
+              if (saved === false) {
+                setReviewError("Your review could not be saved. Try again.");
+                return;
+              }
               setReview(false);
               tell("Thank you for your review.");
             }}
@@ -775,7 +826,8 @@ export function OrderPage({ id, invoice = false }: { id: string; invoice?: boole
               Review
               <textarea name="text" required maxLength={350} />
             </label>
-            <button className="btn solid">Submit Review</button>
+            {reviewError && <p className="form-error" role="alert">{reviewError}</p>}
+            <button className="btn solid" disabled={savingReview}>Submit Review</button>
           </form>
         </Modal>
       )}
@@ -803,6 +855,7 @@ export function ReservationForm({
   const [area, setArea] = useState(
     tables.find((t) => t.id === existing?.table)?.area ?? areas[0] ?? "",
   );
+  const [tableId, setTableId] = useState(existing?.table ?? "");
   const [error, setError] = useState("");
   const minutes = (value: string) => {
     const [hours, mins] = value.split(":").map(Number);
@@ -822,6 +875,7 @@ export function ReservationForm({
           ["Pending", "Confirmed", "Seated"].includes(r.status),
       ),
   );
+  const availableTable = available.find((table) => table.id === tableId);
 
   const [submitting, setSubmitting] = useState(false);
   async function submit(e: FormEvent<HTMLFormElement>) {
@@ -841,6 +895,14 @@ export function ReservationForm({
       setError("Enter the reservation name.");
       return;
     }
+    const phone = String(f.get("phone")).trim();
+    if (!phone) {
+      setError("Enter a phone number for this reservation.");
+      return;
+    }
+    const occasion = reservationOccasions.find((option) => option === f.get("occasion"));
+    const requestedNeeds = f.getAll("needs");
+    const needs = reservationNeeds.filter((option) => requestedNeeds.includes(option));
     const r: Reservation = {
       id:
         existing?.id ??
@@ -850,12 +912,14 @@ export function ReservationForm({
             : Math.max(101, ...reservations.map((r) => Number(r.id.slice(2)))) + 1),
       name,
       email: String(f.get("email")).trim().toLowerCase(),
-      phone: String(f.get("phone")).trim(),
+      phone,
       date,
       time,
       guests,
       table,
       note: String(f.get("note")).trim(),
+      ...(occasion ? { occasion } : {}),
+      ...(needs.length ? { needs } : {}),
       status: staff ? String(f.get("status")) : "Confirmed",
     };
     setSubmitting(true);
@@ -877,6 +941,7 @@ export function ReservationForm({
           <input
             name="name"
             required
+            maxLength={150}
             defaultValue={existing?.name ?? (!staff ? account?.name : undefined)}
             autoComplete="name"
           />
@@ -887,7 +952,8 @@ export function ReservationForm({
             name="phone"
             type="tel"
             required
-            defaultValue={existing?.phone}
+            maxLength={40}
+            defaultValue={existing?.phone ?? (!staff ? account?.phone : undefined)}
             autoComplete="tel"
           />
         </label>
@@ -897,6 +963,7 @@ export function ReservationForm({
             name="email"
             type="email"
             required
+            maxLength={254}
             defaultValue={existing?.email ?? (!staff ? account?.email : undefined)}
             autoComplete="email"
           />
@@ -943,7 +1010,12 @@ export function ReservationForm({
         </label>
         <label>
           Available table
-          <select name="table" required defaultValue={existing?.table ?? ""}>
+          <select
+            name="table"
+            required
+            value={availableTable?.id ?? ""}
+            onChange={(event) => setTableId(event.target.value)}
+          >
             <option value="">Choose a table</option>
             {available.map((t) => (
               <option value={t.id} key={t.id}>
@@ -952,26 +1024,60 @@ export function ReservationForm({
             ))}
           </select>
         </label>
+        <label>
+          Occasion (optional)
+          <select name="occasion" defaultValue={existing?.occasion ?? ""}>
+            <option value="">No special occasion</option>
+            {reservationOccasions.map((occasion) => (
+              <option key={occasion}>{occasion}</option>
+            ))}
+          </select>
+        </label>
         {staff && (
           <label>
             Status
             <select name="status" defaultValue={existing?.status ?? "Confirmed"}>
-              {["Pending", "Confirmed", "Seated", "Completed", "Cancelled"].map((s) => (
+              {reservationStatuses.map((s) => (
                 <option key={s}>{s}</option>
               ))}
             </select>
           </label>
         )}
       </div>
+      <fieldset>
+        <legend>Guest requirements (optional)</legend>
+        <div className="field-grid">
+          {reservationNeeds.map((need) => (
+            <label className="check-field" key={need}>
+              <input
+                type="checkbox"
+                name="needs"
+                value={need}
+                defaultChecked={existing?.needs?.includes(need)}
+              />
+              {need}
+            </label>
+          ))}
+        </div>
+      </fieldset>
       <label>
-        Special requests
+        Special requests (optional)
         <textarea
           name="note"
           defaultValue={existing?.note}
-          placeholder="Optional"
+          placeholder="E.g. dietary requests or a preferred seat"
           maxLength={240}
         />
       </label>
+      {availableTable && (
+        <p className="notice" aria-live="polite">
+          <Icon name="calendar" size={18} />
+          <span>
+            {date} at {time} · {guests} {guests === 1 ? "guest" : "guests"} ·{" "}
+            {availableTable.area} · {availableTable.id}
+          </span>
+        </p>
+      )}
       {!available.length && (
         <p className="form-error" role="status">
           No tables fit this party at the selected time. Try another area or time.
@@ -989,9 +1095,37 @@ export function ReservationForm({
   );
 }
 
+export function ReservationPreferences({ reservation }: { reservation: Reservation }) {
+  const { occasion, needs, note } = reservation;
+  const requirements = Array.isArray(needs) ? needs.join(", ") : "";
+  if (!occasion && !requirements && !note) return null;
+  return (
+    <dl className="detail-list reservation-preferences">
+      {occasion && (
+        <div>
+          <dt>Occasion</dt>
+          <dd>{occasion}</dd>
+        </div>
+      )}
+      {requirements && (
+        <div>
+          <dt>Guest requirements</dt>
+          <dd>{requirements}</dd>
+        </div>
+      )}
+      {note && (
+        <div>
+          <dt>Special requests</dt>
+          <dd>{note}</dd>
+        </div>
+      )}
+    </dl>
+  );
+}
+
 export function ReservePage() {
   const [booking, setBooking] = useState<Reservation>();
-  const { tell } = useApp();
+  const { session, tell } = useApp();
   return (
     <PublicPage title="Reserve a table" description="Choose a time and we’ll save a seat for you.">
       <div className="info-split">
@@ -1004,9 +1138,17 @@ export function ReservePage() {
                 {booking.id} · {booking.date} at {booking.time} · {booking.guests} guests ·{" "}
                 {booking.table}
               </p>
-              <a className="btn solid" href="#/menu">
-                Explore the Menu
-              </a>
+              <ReservationPreferences reservation={booking} />
+              <div className="row-buttons wrap">
+                <a className="btn solid" href="#/menu">
+                  Explore the Menu
+                </a>
+                {session?.role === "Customer" && session.email === booking.email && (
+                  <a className="btn quiet" href="#/customer/reservations">
+                    My Reservations
+                  </a>
+                )}
+              </div>
             </div>
           ) : (
             <ReservationForm
@@ -1029,7 +1171,7 @@ export function QrLanding({ id }: { id?: string }) {
     (t) => t.status !== "Unavailable",
   );
   const [selected, setSelected] = useState(tables[0]?.id ?? "");
-  const table = tables.find((t) => t.id === id);
+  const table = tables.find((t) => encodeURIComponent(t.id) === id || t.id === id);
   return (
     <PublicPage
       title={id && !table ? "Invalid table code" : "Scan to Order"}
@@ -1334,6 +1476,7 @@ export function CustomerPortal({ section }: { section: string }) {
                         <p>
                           {r.date} at {r.time} · {r.guests} guests
                         </p>
+                        <ReservationPreferences reservation={r} />
                       </div>
                       <Badge>{r.status}</Badge>
                       {["Confirmed", "Pending"].includes(r.status) && (

@@ -21,12 +21,16 @@ import {
   getFirestore,
   onSnapshot,
   query,
+  runTransaction,
   setDoc,
   where,
   writeBatch,
 } from "firebase/firestore";
+import { getFunctions, httpsCallable } from "firebase/functions";
+import type { PosRequest, PosResult } from "../functions/posModel";
 import { useEffect, useState } from "react";
-import type { Account, Role } from "./data";
+import type { Account, Dish, Role } from "./data";
+import type { RecordRow } from "./store";
 
 const env = import.meta.env;
 const config = {
@@ -43,6 +47,11 @@ const app =
     ? initializeApp(config)
     : null;
 const auth = app ? getAuth(app) : null;
+const functions = app ? getFunctions(app) : null;
+export async function firebasePos(request: PosRequest) {
+  if (!functions) throw new Error("Firebase is unavailable.");
+  return (await httpsCallable<PosRequest, PosResult>(functions, "posAction")(request)).data;
+}
 const db = app ? getFirestore(app) : null;
 export const firebaseEnabled = !!app;
 
@@ -61,8 +70,8 @@ if (
     });
 }
 
-const staffRoles: Role[] = ["Admin", "Chef", "Waiter"];
-const publicRecordKeys = ["table-records", "areas", "taxes", "coupons"];
+const staffRoles: Role[] = ["Admin", "Manager", "Cashier", "Chef", "Waiter"];
+const publicRecordKeys = ["table-records", "areas", "taxes", "coupons", "pos-settings"];
 
 export function firebaseMessage(
   error: unknown,
@@ -182,6 +191,24 @@ export async function firebaseSaveProfile(next: Account) {
 export async function firebaseSetStaff(email: string, roles: Role[]) {
   await setDoc(roleGrant(email), { roles: roles.filter((role) => staffRoles.includes(role)) });
 }
+
+export async function firebaseAddMenuItems(items: Dish[]) {
+  const database = db;
+  if (!database) throw new Error("Firebase is unavailable.");
+  const entries = items.map((item) => ({ item, ref: doc(database, "menu", item.id) }));
+  return runTransaction(database, async (transaction) => {
+    const snapshots = await Promise.all(entries.map(({ ref }) => transaction.get(ref)));
+    let count = 0;
+    for (const [index, { item, ref }] of entries.entries()) {
+      if (!snapshots[index].exists()) {
+        transaction.set(ref, item);
+        count++;
+      }
+    }
+    return count;
+  });
+}
+
 async function writeIdentity() {
   await auth!.authStateReady();
   if (auth!.currentUser) return auth!.currentUser;
@@ -224,22 +251,43 @@ export function useFirebaseRows<T extends CloudRow>(
     );
   }, [key, scope.kind, owner, space]);
   const rows = state.space === space ? state.rows : [];
-  async function write(next: T[]) {
+  async function write(next: T[], skip: readonly string[] = []) {
     const user = await writeIdentity();
     const batch = writeBatch(db!);
     const byId = new Map(rows.map((row) => [row.id, row]));
     const nextIds = new Set(next.map((row) => row.id));
     const owned = ["orders", "reservations", "reviews"].includes(key);
     for (const row of next) {
+      if (skip.includes(row.id)) continue;
       const old = byId.get(row.id);
       if (old && JSON.stringify(old) === JSON.stringify(row)) continue;
       const record = owned ? { ...row, ownerUid: row.ownerUid ?? old?.ownerUid ?? user.uid } : row;
       batch.set(doc(db!, key, row.id), record);
     }
-    for (const old of rows) if (!nextIds.has(old.id)) batch.delete(doc(db!, key, old.id));
+    for (const old of rows)
+      if (!nextIds.has(old.id) && !skip.includes(old.id)) batch.delete(doc(db!, key, old.id));
     await batch.commit();
   }
-  return [rows, write] as const;
+  return [rows, write, state.space === space] as const;
+}
+
+export function useFirebasePosConfig(enabled: boolean, uid: string) {
+  const [state, setState] = useState<{ uid: string; records: Record<string, RecordRow[]> }>({ uid: "", records: {} });
+  useEffect(() => {
+    if (!enabled || !db) return;
+    const database = db;
+    const stops = ["branches", "discounts"].map((key) => onSnapshot(
+      doc(database, "restaurantPrivate", key),
+      (snapshot) => setState((previous) => {
+        const records = { ...(previous.uid === uid ? previous.records : {}) };
+        if (snapshot.exists()) records[key] = snapshot.data().rows as RecordRow[];
+        else delete records[key];
+        return { uid, records };
+      }),
+    ));
+    return () => stops.forEach((stop) => stop());
+  }, [enabled, uid]);
+  return enabled && state.uid === uid ? state.records : {};
 }
 
 export function useFirebaseRecords(
@@ -258,12 +306,35 @@ export function useFirebaseRecords(
     isAdmin ? { kind: "staff", uid } : { kind: "off" },
     report,
   );
+  const [posMovements] = useFirebaseRows<Row>(
+    "restaurantPrivate/movements/posEntries",
+    isAdmin ? { kind: "staff", uid } : { kind: "off" },
+    report,
+  );
   const records = Object.fromEntries([...open, ...privateDocs].map((doc) => [doc.id, doc.rows]));
-  function save(next: Record<string, Row[]>) {
+  if (posMovements.length) records.movements = [...(records.movements ?? []),
+    ...posMovements.map((move) => ({ ...move, Origin: "POS" }))];
+  function saveInventory(docs: { id: string; rows: Row[] }[]) {
+    const previous: Record<string, { rows: Row[] } | null> = {};
+    const next: typeof previous = {};
+    for (const key of ["stock", "movements", "purchases"]) {
+      const before = privateDocs.find((row) => row.id === key);
+      const after = docs.find((row) => row.id === key);
+      const afterRows = key === "movements" ? after?.rows.filter((row) => row.Origin !== "POS") : after?.rows;
+      const unchanged = JSON.stringify(before?.rows ?? []) === JSON.stringify(afterRows ?? []);
+      if (unchanged) continue;
+      previous[key] = before ? { rows: before.rows } : null;
+      next[key] = afterRows ? { rows: afterRows } : null;
+    }
+    if (Object.keys(next).length && functions)
+      return httpsCallable(functions, "editInventory")({ previous, next });
+  }
+  async function save(next: Record<string, Row[]>) {
     const docs = Object.entries(next).map(([id, rows]) => ({ id, rows }));
+    await saveInventory(docs);
     return Promise.all([
       saveOpen(docs.filter((row) => publicRecordKeys.includes(row.id))),
-      savePrivate(docs.filter((row) => !publicRecordKeys.includes(row.id))),
+      savePrivate(docs.filter((row) => !publicRecordKeys.includes(row.id)), ["stock", "movements", "purchases"]),
     ]);
   }
   return [records, save] as const;

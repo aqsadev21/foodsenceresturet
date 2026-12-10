@@ -4,12 +4,14 @@ import FirebaseAuth from "./FirebaseAuth";
 import {
   firebaseEnabled,
   firebaseLogout,
+  firebasePos,
   firebaseMessage,
   firebaseSaveProfile,
   firebaseSetFavorites,
   firebaseSetStaff,
   useFirebaseIdentity,
   useFirebaseProfiles,
+  useFirebasePosConfig,
   useFirebaseRecords,
   useFirebaseRows,
 } from "./firebase";
@@ -27,15 +29,17 @@ import { AppContext, homeFor } from "./store";
 import type { RecordRow, Session } from "./store";
 import {
   demoAccounts,
-  initialMenu,
   initialOrders,
   initialReservations,
   initialReviews,
   progress,
+  useDemoMenu,
   useStored,
 } from "./data";
 import type { Account, Dish, Line, Order, Reservation, Review, Role, Status } from "./data";
 import { Empty, Icon } from "./ui";
+import { demoPos } from "./pos/demo";
+import type { PosCommand } from "../functions/posModel";
 
 function route() {
   return window.location.hash.replace(/^#/, "").split("?")[0] || "/";
@@ -44,6 +48,8 @@ const rolePaths: Record<string, Role> = {
   admin: "Admin",
   chef: "Chef",
   waiter: "Waiter",
+  manager: "Manager",
+  cashier: "Cashier",
   customer: "Customer",
 };
 
@@ -54,7 +60,7 @@ export default function App() {
   const [demoUsers, setDemoUsers] = useStored("accounts", demoAccounts);
   const [local, setLocal] = useStored<Session | null>("session", null);
   const [temporary, setTemporary] = useStored<Session | null>("session", null, false);
-  const [demoMenu, setDemoMenu] = useStored("menu", initialMenu);
+  const [demoMenu, setDemoMenu] = useDemoMenu();
   const [demoOrders, setDemoOrders] = useStored("orders", initialOrders);
   const [demoReservations, setDemoReservations] = useStored("reservations", initialReservations);
   const [demoReviews, setDemoReviews] = useStored("reviews", initialReviews);
@@ -89,7 +95,7 @@ export default function App() {
   const privateScope = identity.uid
     ? { kind: isAdmin ? ("staff" as const) : ("owner" as const), uid: identity.uid }
     : { kind: "off" as const };
-  const [liveMenu, writeMenu] = useFirebaseRows<Dish>("menu", { kind: "public" }, tell);
+  const [liveMenu, writeMenu, menuReady] = useFirebaseRows<Dish>("menu", { kind: "public" }, tell);
   const [liveOrders, writeOrders] = useFirebaseRows<Order>("orders", scope, tell);
   const [liveReservations, writeReservations] = useFirebaseRows<Reservation>(
     "reservations",
@@ -98,6 +104,7 @@ export default function App() {
   );
   const [liveReviews, writeReviews] = useFirebaseRows<Review>("reviews", privateScope, tell);
   const [liveRecords, writeRecords] = useFirebaseRecords(isAdmin, identity.uid, tell);
+  const posConfig = useFirebasePosConfig(isTeam && !isAdmin, identity.uid);
   const { accounts: liveAccounts, mine } = useFirebaseProfiles(identity, isAdmin, tell);
   const account =
     activeAccount && mine
@@ -119,7 +126,7 @@ export default function App() {
     : demoOrders;
   const reservations = firebaseEnabled ? liveReservations : demoReservations;
   const reviews = firebaseEnabled ? liveReviews : demoReviews;
-  const records = firebaseEnabled ? liveRecords : demoRecords;
+  const records = firebaseEnabled ? { ...liveRecords, ...posConfig } : demoRecords;
   const AuthPage = firebaseEnabled ? FirebaseAuth : Auth;
 
   async function save(change: Promise<unknown>) {
@@ -127,7 +134,7 @@ export default function App() {
       await change;
       return true;
     } catch (error) {
-      tell(firebaseMessage(error));
+      tell(firebaseMessage(error, error instanceof Error ? error.message : undefined));
       return false;
     }
   }
@@ -138,9 +145,9 @@ export default function App() {
   const setReservations = (next: Reservation[]) =>
     firebaseEnabled ? save(writeReservations(next)) : setDemoReservations(next);
   const setReviews = (next: Review[]) =>
-    firebaseEnabled ? void save(writeReviews(next)) : setDemoReviews(next);
+    firebaseEnabled ? save(writeReviews(next)) : setDemoReviews(next);
   const setRecords = (next: Record<string, RecordRow[]>) =>
-    firebaseEnabled ? void save(writeRecords(next)) : setDemoRecords(next);
+    firebaseEnabled ? save(writeRecords(next)) : setDemoRecords(next);
   function setAccounts(next: Account[]) {
     if (!firebaseEnabled) {
       setDemoUsers(next);
@@ -209,6 +216,10 @@ export default function App() {
     const current = orders.find((o) => o.id === order.id);
     if (!current || !member) return;
     const role = member.role;
+    if (current.pos) {
+      await save(posAction({ kind: "status", id: current.id, from: current.status, to: status }));
+      return;
+    }
     const next = progress[progress.indexOf(current.status as (typeof progress)[number]) + 1];
     const allowed =
       role === "Admin" ||
@@ -245,6 +256,13 @@ export default function App() {
     if (!firebaseEnabled || role === "Admin")
       setRecords({ ...records, audit: [log, ...(records.audit ?? [])] });
     tell(current.id + " · " + status);
+  }
+  async function posAction(command: PosCommand, commandId: string = crypto.randomUUID()) {
+    if (!member || !account || member.role === "Customer") throw new Error("Sign in with a staff account.");
+    const request = { command, commandId, role: member.role };
+    if (firebaseEnabled) return firebasePos(request);
+    return demoPos({ uid: member.email.replace(/[^a-z0-9]/gi, "_"), name: account.name, role: member.role }, request,
+      { orders, menu, records, setOrders: setDemoOrders, setRecords: setDemoRecords });
   }
   function toggleFavorite(id: string) {
     const has = favorites.includes(id);
@@ -380,6 +398,9 @@ export default function App() {
         account,
         session: member,
         firebase: firebaseEnabled,
+        uid: firebaseEnabled ? identity.uid : (member?.email.replace(/[^a-z0-9]/gi, "_") ?? ""),
+        menuReady: !firebaseEnabled || menuReady,
+        posAction,
         signIn,
         signOut,
         accounts,

@@ -1,24 +1,35 @@
-import { useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useState } from "react";
 import type { FormEvent } from "react";
 import {
   branches,
   categories,
+  categoryLabel,
   configuredTables,
   localTime,
+  missingMenuAdditions,
   money,
   paymentMethods,
   progress,
+  reservationOccasions,
+  reservationStatuses,
   restaurantDay,
   statuses,
   today,
   totals,
 } from "./data";
 import type { Dish, Line, Order, OrderType, Reservation, Role, Status } from "./data";
-import { Invoice, OrderTimeline, Profile, ReservationForm, usePricing } from "./Customer";
+import { Invoice, OrderTimeline, Profile, ReservationForm, ReservationPreferences, usePricing } from "./Customer";
+import { firebaseAddMenuItems, firebaseMessage } from "./firebase";
 import { getRows, RecordManager, registry, TableView } from "./Management";
 import { useApp } from "./store";
 import { Badge, Empty, Icon, Logo, Modal, SectionHead } from "./ui";
 import type { IconName } from "./ui";
+import { asPos, occupies, paymentLabel } from "../functions/posModel";
+import { nextPosStatus } from "../functions/posEngine";
+const Terminal = lazy(() => import("./pos/Terminal").then((module) => ({ default: module.Terminal })));
+const PosOrders = lazy(() => import("./pos/PosOperations").then((module) => ({ default: module.PosOrders })));
+const PosRegister = lazy(() => import("./pos/PosOperations").then((module) => ({ default: module.PosRegister })));
+const PosReports = lazy(() => import("./pos/PosOperations").then((module) => ({ default: module.PosReports })));
 
 type NavItem = [string, string, IconName];
 const adminNav: { label: string; items: NavItem[] }[] = [
@@ -26,6 +37,7 @@ const adminNav: { label: string; items: NavItem[] }[] = [
     label: "Workspace",
     items: [
       ["Dashboard", "dashboard", "grid"],
+      ["POS System", "pos", "card"],
       ["Menu management", "menu", "menu"],
       ["Orders", "orders", "bag"],
       ["Kitchen display", "kitchen", "chef"],
@@ -34,6 +46,15 @@ const adminNav: { label: string; items: NavItem[] }[] = [
       ["Inventory", "stock", "box"],
       ["Staff", "staff", "users"],
       ["Reports & analytics", "reports", "chart"],
+    ],
+  },
+  {
+    label: "Point of sale",
+    items: [
+      ["POS orders", "pos-orders", "bag"],
+      ["Cash register", "pos-register", "card"],
+      ["POS reports", "pos-reports", "chart"],
+      ["POS settings", "pos-settings", "settings"],
     ],
   },
   {
@@ -92,7 +113,10 @@ const adminNav: { label: string; items: NavItem[] }[] = [
     ],
   },
 ];
-const limitedNav: Record<"Chef" | "Waiter", { label: string; items: NavItem[] }[]> = {
+type WorkspaceRole = Exclude<Role, "Customer">;
+const limitedNav: Record<Exclude<WorkspaceRole, "Admin">, { label: string; items: NavItem[] }[]> = {
+  Cashier: [{ label: "Point of sale", items: [["POS System", "pos", "card"], ["POS orders", "pos-orders", "bag"], ["Cash register", "pos-register", "clock"]] }],
+  Manager: [{ label: "Point of sale", items: [["POS reports", "pos-reports", "chart"], ["POS orders & refunds", "pos-orders", "bag"], ["Cash register", "pos-register", "card"]] }],
   Chef: [
     {
       label: "Kitchen",
@@ -108,6 +132,8 @@ const limitedNav: Record<"Chef" | "Waiter", { label: string; items: NavItem[] }[
       label: "Dining service",
       items: [
         ["Assigned tables", "tables", "grid"],
+        ["POS System", "pos", "card"],
+        ["POS orders", "pos-orders", "bag"],
         ["Create customer order", "create-order", "plus"],
         ["Active orders", "orders", "bag"],
         ["Ready to serve", "ready", "chef"],
@@ -292,7 +318,9 @@ function ChannelChart({ orders }: { orders: Order[] }) {
     </section>
   );
 }
-const orderTotal = (o: Order) => totals(o.lines, o.discount, o.tax).total;
+const orderTotal = (o: Order) => o.pos ? o.pos.bill.total / 100 : totals(o.lines, o.discount, o.tax).total;
+const orderPaymentLabel = (order: Order) => order.pos ? paymentLabel(order.pos) : order.paid ? "Paid" : "Unpaid";
+const actionLabel = (target: Status) => target === "Preparing" ? "Start cooking" : target === "Ready" ? "Mark as ready" : "Complete ticket";
 
 function Dashboard() {
   const { orders, reservations, menu, records, account } = useApp();
@@ -471,7 +499,7 @@ function Search({
 }
 
 function MenuManager({ readOnly = false }: { readOnly?: boolean }) {
-  const { menu, setMenu, records, tell } = useApp();
+  const { menu, setMenu, records, tell, firebase, session } = useApp();
   const [query, setQuery] = useState("");
   const [category, setCategory] = useState("All categories");
   const [state, setState] = useState("All statuses");
@@ -480,7 +508,9 @@ function MenuManager({ readOnly = false }: { readOnly?: boolean }) {
   const [remove, setRemove] = useState<Dish>();
   const [error, setError] = useState("");
   const [image, setImage] = useState("");
-  const [prices, setPrices] = useState<Dish["sizes"]>([]);
+  const [prices, setPrices] = useState<(Dish["sizes"][number] & { draftId: string })[]>([]);
+  const [addingDefaults, setAddingDefaults] = useState(false);
+  const defaults = firebase && session?.role === "Admin" ? missingMenuAdditions(menu) : [];
   const categoryOptions = [
     ...new Set([
       ...categories,
@@ -491,9 +521,20 @@ function MenuManager({ readOnly = false }: { readOnly?: boolean }) {
   ];
   function open(dish: Dish | null) {
     setImage(dish?.image ?? "");
-    setPrices(dish?.sizes ?? [{ name: "Single serving", price: 0 }]);
+    setPrices((dish?.sizes ?? [{ name: "Single serving", price: 0 }]).map((size) => ({ ...size, draftId: crypto.randomUUID() })));
     setError("");
     setEdit(dish);
+  }
+  async function addDefaults() {
+    setAddingDefaults(true);
+    try {
+      const count = await firebaseAddMenuItems(defaults);
+      tell(count ? `Added ${count} menu items.` : "These menu items are already available.");
+    } catch (error) {
+      tell(firebaseMessage(error, "Could not add the menu items. Try again."));
+    } finally {
+      setAddingDefaults(false);
+    }
   }
   function save(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
@@ -507,7 +548,12 @@ function MenuManager({ readOnly = false }: { readOnly?: boolean }) {
       setError("A dish with this name already exists.");
       return;
     }
-    const sizes = prices.map((s) => ({ ...s, name: s.name.trim() }));
+    const sizes = prices.map((size, index) => ({ price: size.price, name: size.name.trim(),
+      recipe: Object.fromEntries(f.getAll("ingredients").flatMap((ingredient) => {
+        const field = String(f.get(`variant:${index}:${ingredient}`) ?? "").trim();
+        return field && Number.isFinite(Number(field)) ? [[String(ingredient), Number(field)]] : [];
+      })),
+    }));
     if (new Set(sizes.map((s) => s.name.toLowerCase())).size !== sizes.length) {
       setError("Use a different name for each serving size.");
       return;
@@ -523,6 +569,10 @@ function MenuManager({ readOnly = false }: { readOnly?: boolean }) {
       rating: edit?.rating ?? 0,
       popular: edit?.popular ?? 0,
       ingredients: f.getAll("ingredients").join(", "),
+      recipe: Object.fromEntries(f.getAll("ingredients").flatMap((entry) => {
+        const quantity = Number(f.get("recipe:" + String(entry)));
+        return quantity > 0 && Number.isFinite(quantity) ? [[String(entry), quantity]] : [];
+      })),
     };
     setMenu(edit ? menu.map((d) => (d.id === edit.id ? next : d)) : [next, ...menu]);
     setEdit(undefined);
@@ -532,7 +582,7 @@ function MenuManager({ readOnly = false }: { readOnly?: boolean }) {
     (d) =>
       (category === "All categories" || d.category === category) &&
       (state === "All statuses" || d.available === (state === "Available")) &&
-      [d.name, d.category, d.description].some((s) =>
+      [d.name, d.category, categoryLabel(d.category), d.description].some((s) =>
         s.toLowerCase().includes(query.toLowerCase()),
       ),
   );
@@ -547,7 +597,7 @@ function MenuManager({ readOnly = false }: { readOnly?: boolean }) {
         >
           <option>All categories</option>
           {categoryOptions.map((c) => (
-            <option key={c}>{c}</option>
+            <option key={c} value={c}>{categoryLabel(c)}</option>
           ))}
         </select>
         <select aria-label="Availability" value={state} onChange={(e) => setState(e.target.value)}>
@@ -560,6 +610,11 @@ function MenuManager({ readOnly = false }: { readOnly?: boolean }) {
             <Icon name="plus" /> Add Menu Item
           </button>
         )}
+        {defaults.length > 0 && (
+          <button className="btn quiet" onClick={addDefaults} disabled={addingDefaults}>
+            {addingDefaults ? "Adding menu items…" : "Add Missing Menu Items"}
+          </button>
+        )}
       </div>
       <TableView
         columns={["Dish", "Category", "From", "Availability", "Actions"]}
@@ -570,7 +625,7 @@ function MenuManager({ readOnly = false }: { readOnly?: boolean }) {
               <img src={d.image} alt="" />
               <strong>{d.name}</strong>
             </div>,
-            d.category,
+            categoryLabel(d.category),
             money(d.sizes[0].price),
             <Badge>{d.available ? "Available" : "Unavailable"}</Badge>,
             <div className="table-buttons">
@@ -614,7 +669,7 @@ function MenuManager({ readOnly = false }: { readOnly?: boolean }) {
                 Category
                 <select name="category" defaultValue={edit?.category}>
                   {categoryOptions.map((c) => (
-                    <option key={c}>{c}</option>
+                    <option key={c} value={c}>{categoryLabel(c)}</option>
                   ))}
                 </select>
               </label>
@@ -652,7 +707,7 @@ function MenuManager({ readOnly = false }: { readOnly?: boolean }) {
             <fieldset className="stack">
               <legend>Serving sizes and prices</legend>
               {prices.map((s, i) => (
-                <div className="price-fields" key={i}>
+                <div className="price-fields" key={s.draftId}>
                   <label>
                     Size
                     <input
@@ -671,7 +726,8 @@ function MenuManager({ readOnly = false }: { readOnly?: boolean }) {
                     <input
                       type="number"
                       required
-                      min="1"
+                      min=".01"
+                      step=".01"
                       value={s.price || ""}
                       onChange={(e) =>
                         setPrices(
@@ -701,7 +757,7 @@ function MenuManager({ readOnly = false }: { readOnly?: boolean }) {
               <button
                 type="button"
                 className="btn quiet align-start"
-                onClick={() => setPrices([...prices, { name: "", price: 0 }])}
+                onClick={() => setPrices([...prices, { name: "", price: 0, draftId: crypto.randomUUID() }])}
               >
                 Add Serving Size
               </button>
@@ -714,6 +770,23 @@ function MenuManager({ readOnly = false }: { readOnly?: boolean }) {
                 ))}
               </select>
             </label>
+            <details className="stack">
+              <summary>Stock quantities per serving</summary>
+              <p className="muted">Select the ingredients above, then enter the quantity used per serving. A size can override the base quantity. Enter zero to skip that ingredient for the size.</p>
+              <div className="form-grid">
+                {getRows(records, "ingredients").map((ingredient) => <label key={ingredient.id}>
+                  {ingredient.Name} ({ingredient.Unit})
+                  <input type="number" name={"recipe:" + ingredient.Name} min="0" max="1000" step=".000001" defaultValue={edit?.recipe?.[ingredient.Name]} />
+                </label>)}
+              </div>
+              {prices.map((size, index) => (prices.length > 1 || Boolean(Object.keys(size.recipe ?? {}).length)) && <fieldset className="stack" key={size.draftId}>
+                <legend>{size.name || `Size ${index + 1}`} overrides</legend>
+                <div className="form-grid">{getRows(records, "ingredients").map((ingredient) => <label key={ingredient.id}>
+                  {ingredient.Name} ({ingredient.Unit})
+                  <input type="number" name={`variant:${index}:${ingredient.Name}`} min="0" max="1000" step=".000001" defaultValue={size.recipe?.[ingredient.Name]} />
+                </label>)}</div>
+              </fieldset>)}
+            </details>
             <label className="check-field">
               <input type="checkbox" name="available" defaultChecked={edit?.available ?? true} />{" "}
               Available to order
@@ -976,18 +1049,18 @@ function OrderEditor({
 }
 
 function OrderDetails({ id, close, role }: { id: string; close: () => void; role: Role }) {
-  const { orders, advance, setOrders, tell } = useApp();
+  const { orders, advance, setOrders, tell, go } = useApp();
   const order = orders.find((o) => o.id === id);
   const [invoice, setInvoice] = useState(false);
   const [cancel, setCancel] = useState(false);
   if (!order) return null;
-  const next = progress[progress.indexOf(order.status as (typeof progress)[number]) + 1];
+  const pos = asPos(order);
+  const next = pos ? nextPosStatus(pos, role) : progress[progress.indexOf(order.status as (typeof progress)[number]) + 1];
   const actionAllowed =
-    role === "Admin" ||
+    Boolean(pos && next) || role === "Admin" ||
     (role === "Chef" && ["Pending", "Confirmed", "Preparing"].includes(order.status)) ||
     (role === "Waiter" && ["Ready", "Served"].includes(order.status));
-  const canBill =
-    (role === "Admin" || role === "Waiter") && ["Served", "Completed"].includes(order.status);
+  const canBill = !pos && (role === "Admin" || role === "Waiter") && ["Served", "Completed"].includes(order.status);
   return (
     <Modal title={invoice ? "Invoice · " + order.id : "Order " + order.id} close={close}>
       {invoice ? (
@@ -1015,7 +1088,7 @@ function OrderDetails({ id, close, role }: { id: string; close: () => void; role
           </ul>
           <div className="row-between">
             <b>{money(orderTotal(order))}</b>
-            <Badge>{order.paid ? "Paid" : "Unpaid"}</Badge>
+            <Badge>{orderPaymentLabel(order)}</Badge>
           </div>
           <OrderTimeline order={order} />
           {cancel ? (
@@ -1036,17 +1109,20 @@ function OrderDetails({ id, close, role }: { id: string; close: () => void; role
             </div>
           ) : (
             <div className="row-buttons wrap">
-              {role === "Admin" &&
+              {role === "Admin" && !pos &&
                 ["Pending", "Confirmed", "Preparing"].includes(order.status) &&
                 !order.paid && (
                   <button className="btn quiet danger-text" onClick={() => setCancel(true)}>
                     Cancel Order
                   </button>
                 )}
-              {actionAllowed && next && nextAction[order.status] && (
+              {actionAllowed && next && (pos || nextAction[order.status]) && (
                 <button className="btn solid" onClick={() => advance(order, next)}>
-                  {nextAction[order.status]}
+                  {pos ? actionLabel(next) : nextAction[order.status]}
                 </button>
+              )}
+              {pos && (role === "Admin" || role === "Waiter") && (role !== "Waiter" || order.type === "Dine-in") && (
+                <button className="btn quiet" onClick={() => go("/" + role.toLowerCase() + "/pos-orders?order=" + order.id)}>Open POS order</button>
               )}
               {canBill &&
                 (order.billed ? (
@@ -1173,11 +1249,11 @@ function OrdersManager({
             o.type,
             localTime(o.created),
             money(orderTotal(o)),
-            <Badge>{o.paid ? "Paid" : "Unpaid"}</Badge>,
+            <Badge>{orderPaymentLabel(o)}</Badge>,
             <Badge>{o.status}</Badge>,
             <div className="table-buttons">
               <button onClick={() => setSelected(o.id)}>View</button>
-              {role === "Admin" &&
+              {role === "Admin" && !o.pos &&
                 !o.paid &&
                 !o.billed &&
                 ["Pending", "Confirmed"].includes(o.status) && (
@@ -1231,7 +1307,7 @@ function Kitchen({ role }: { role: Role }) {
       <div className="kitchen-toolbar">
         <div className="live">
           <i />
-          Live kitchen <span>· FoodSense Gulberg</span>
+          Live kitchen <span>· FoodSense</span>
         </div>
         <a className="btn quiet" href={role === "Chef" ? "#/chef/history" : "#/admin/orders"}>
           <Icon name="clock" /> Order History
@@ -1251,9 +1327,9 @@ function Kitchen({ role }: { role: Role }) {
               </header>
               {tickets.length === 0 && <p className="kanban-empty">No orders</p>}
               {tickets.map((o) => {
-                const target =
-                  progress[progress.indexOf(o.status as (typeof progress)[number]) + 1];
-                const canAdvance = target && (i < 2 || role === "Admin");
+                const pos = asPos(o);
+                const target = pos ? nextPosStatus(pos, role) : progress[progress.indexOf(o.status as (typeof progress)[number]) + 1];
+                const canAdvance = target && (pos || i < 2 || role === "Admin");
                 return (
                   <article className="kitchen-card" key={o.id}>
                     <div className="ticket-head">
@@ -1267,19 +1343,21 @@ function Kitchen({ role }: { role: Role }) {
                         min
                       </span>
                     </div>
-                    <div className="table-label">{o.table || o.type}</div>
+                    <div className="table-label">{o.type}{o.table ? " · " + o.table : ""}</div>
+                    {pos && <small>{o.branch}</small>}
                     <ul>
                       {o.lines.map((l) => (
                         <li key={l.key}>
-                          {l.quantity} × {l.name}
+                          {l.quantity} × {l.name}{pos && l.size ? " · " + l.size : ""}
+                          {pos && (l.posBatch ?? 1) > Math.max(1, pos.pos.preparedThrough ?? 0) && <small>Added to ticket</small>}
                           {l.note && <small>{l.note}</small>}
                         </li>
                       ))}
                     </ul>
                     {o.note && <p>{o.note}</p>}
-                    {canAdvance && nextAction[o.status] ? (
+                    {canAdvance && target && (pos || nextAction[o.status]) ? (
                       <button className="btn solid" onClick={() => advance(o, target)}>
-                        {nextAction[o.status]}
+                        {pos ? actionLabel(target) : nextAction[o.status]}
                       </button>
                     ) : (
                       <button className="btn quiet" onClick={() => setSelected(o.id)}>
@@ -1304,7 +1382,7 @@ function TablesFloor({ role }: { role: Role }) {
   const [order, setOrder] = useState("");
   const [create, setCreate] = useState("");
   const [area, setArea] = useState("All areas");
-  const active = orders.filter((o) => o.table && !["Completed", "Cancelled"].includes(o.status));
+  const active = orders.filter((o) => o.table && (o.pos ? occupies(o) : !["Completed", "Cancelled"].includes(o.status)));
   const reservationsToday = reservations.filter(
     (r) => r.date === today() && r.status === "Confirmed",
   );
@@ -1392,6 +1470,8 @@ function ReservationsManager() {
   const [month, setMonth] = useState(() => new Date(today() + "T12:00"));
   const [day, setDay] = useState("");
   const [query, setQuery] = useState("");
+  const [status, setStatus] = useState("");
+  const [occasion, setOccasion] = useState("");
   const [edit, setEdit] = useState<Reservation | null | undefined>();
   const [selected, setSelected] = useState<Reservation>();
   const [cancel, setCancel] = useState<Reservation>();
@@ -1403,12 +1483,24 @@ function ReservationsManager() {
   const rows = reservations.filter(
     (r) =>
       (!day || r.date === day) &&
-      [r.name, r.id, r.table].some((v) => v.toLowerCase().includes(query.toLowerCase())),
+      (!status || r.status === status) &&
+      (!occasion || r.occasion === occasion) &&
+      [r.name, r.id, r.table, r.email, r.phone, r.occasion ?? ""].some((value) =>
+        value.toLowerCase().includes(query.trim().toLowerCase()),
+      ),
   );
   return (
     <>
       <div className="workspace-toolbar">
         <Search value={query} change={setQuery} placeholder="Search reservations..." />
+        <select aria-label="Reservation status" value={status} onChange={(e) => setStatus(e.target.value)}>
+          <option value="">All statuses</option>
+          {reservationStatuses.map((option) => <option key={option}>{option}</option>)}
+        </select>
+        <select aria-label="Reservation occasion" value={occasion} onChange={(e) => setOccasion(e.target.value)}>
+          <option value="">All occasions</option>
+          {reservationOccasions.map((option) => <option key={option}>{option}</option>)}
+        </select>
         <button className="btn solid" onClick={() => setEdit(null)}>
           <Icon name="plus" /> New Reservation
         </button>
@@ -1494,7 +1586,7 @@ function ReservationsManager() {
         </button>
       )}
       <TableView
-        columns={["Reference", "Guest", "Date", "Time", "Guests", "Table", "Status", "Actions"]}
+        columns={["Reference", "Guest", "Date", "Time", "Guests", "Table", "Occasion", "Status", "Actions"]}
         rows={rows.map((r) => ({
           id: r.id,
           cells: [
@@ -1504,6 +1596,7 @@ function ReservationsManager() {
             r.time,
             r.guests,
             r.table,
+            r.occasion ?? "—",
             <Badge>{r.status}</Badge>,
             <div className="table-buttons">
               <button onClick={() => setSelected(r)}>View</button>
@@ -1534,16 +1627,26 @@ function ReservationsManager() {
       )}
       {selected && (
         <Modal title={"Reservation " + selected.id} close={() => setSelected(undefined)}>
-          <dl className="detail-list">
-            {Object.entries(selected)
-              .slice(1)
-              .map(([key, val]) => (
-                <div key={key}>
-                  <dt>{key}</dt>
-                  <dd>{val || "—"}</dd>
+          <div className="stack">
+            <dl className="detail-list">
+              {[
+                ["Guest", selected.name],
+                ["Email", selected.email],
+                ["Phone", selected.phone],
+                ["Date", selected.date],
+                ["Time", selected.time],
+                ["Guests", selected.guests],
+                ["Table", selected.table],
+                ["Status", selected.status],
+              ].map(([label, value]) => (
+                <div key={label}>
+                  <dt>{label}</dt>
+                  <dd>{value || "—"}</dd>
                 </div>
               ))}
-          </dl>
+            </dl>
+            <ReservationPreferences reservation={selected} />
+          </div>
         </Modal>
       )}
       {cancel && (
@@ -1573,20 +1676,41 @@ function ReservationsManager() {
 
 function QRManager() {
   const { records } = useApp();
-  const tables = configuredTables(records["table-records"]);
-  const [table, setTable] = useState(tables[tables.length - 1]?.id ?? "");
+  const tables = configuredTables(records["table-records"]).filter(
+    (table) => table.status !== "Unavailable",
+  );
+  const [selection, setSelection] = useState("");
+  const table = tables.find((entry) => entry.id === selection)?.id ?? tables.at(-1)?.id ?? "";
+  const route = table ? "#/qr/" + encodeURIComponent(table) : "";
+  const url = route ? new URL(route, window.location.href).href : "";
+  const [qr, setQr] = useState<{ url: string; image?: string; error?: boolean }>();
+  const currentQr = qr?.url === url ? qr : undefined;
+  const localAddress = ["localhost", "127.0.0.1", "[::1]"].includes(window.location.hostname);
+  useEffect(() => {
+    if (!url) return;
+    let active = true;
+    void import("qrcode")
+      .then(({ toDataURL }) => toDataURL(url, { width: 360 }))
+      .then(
+        (image) => { if (active) setQr({ url, image }); },
+        () => { if (active) setQr({ url, error: true }); },
+      );
+    return () => { active = false; };
+  }, [url]);
+
   return (
     <>
       <div className="workspace-toolbar">
         <label className="inline-field">
           Dining table
-          <select value={table} onChange={(e) => setTable(e.target.value)}>
+          <select value={table} onChange={(e) => setSelection(e.target.value)} disabled={!tables.length}>
+            {!tables.length && <option value="">No available tables</option>}
             {tables.map((t) => (
               <option key={t.id}>{t.id}</option>
             ))}
           </select>
         </label>
-        <button className="btn solid" onClick={() => window.print()}>
+        <button className="btn solid" onClick={() => window.print()} disabled={!currentQr?.image}>
           <Icon name="print" /> Print Table Card
         </button>
       </div>
@@ -1594,20 +1718,27 @@ function QRManager() {
         <section className="qr-poster print-target">
           <Logo />
           <p>FoodSense Gulberg</p>
-          <div className="qr-placeholder" aria-label="Decorative QR placeholder">
-            <Icon name="qr" size={142} />
-            <span>QR PLACEHOLDER</span>
-          </div>
+          {currentQr?.image ? (
+            <img className="table-qr" src={currentQr.image} alt={"Ordering QR code for " + table} />
+          ) : (
+            <p role="status">
+              {currentQr?.error
+                ? "The QR code could not be generated."
+                : table
+                  ? "Generating QR code…"
+                  : "Add an available table to generate a card."}
+            </p>
+          )}
           <h2>Scan to Order</h2>
-          <span>Table {table.replace(/^T-/, "")}</span>
+          {table && <span>Table {table.replace(/^T-/, "")}</span>}
           <small>No app installation required</small>
         </section>
         <section className="card panel stack">
           <h2>Table ordering</h2>
-          <p>
-            Preview the customer experience for this table. The printed artwork has space for the
-            table’s live QR code.
-          </p>
+          <p>Scan the printed code to open the menu for the selected table.</p>
+          {localAddress && (
+            <p>For a phone to open the link, generate the card from the hosted or network address.</p>
+          )}
           <ol className="timeline">
             {[
               "Confirm the assigned table",
@@ -1623,9 +1754,11 @@ function QRManager() {
               </li>
             ))}
           </ol>
-          <a className="btn solid" href={"#/qr/" + table}>
-            Preview Table Link <Icon name="arrow" />
-          </a>
+          {table && (
+            <a className="btn solid" href={route}>
+              Preview Table Link <Icon name="arrow" />
+            </a>
+          )}
         </section>
       </div>
     </>
@@ -1633,7 +1766,7 @@ function QRManager() {
 }
 
 function Billing({ paymentsOnly = false }: { paymentsOnly?: boolean }) {
-  const { orders, setOrders, tell } = useApp();
+  const { orders, setOrders, tell, go } = useApp();
   const [query, setQuery] = useState("");
   const [status, setStatus] = useState("All payments");
   const [invoice, setInvoice] = useState("");
@@ -1693,9 +1826,11 @@ function Billing({ paymentsOnly = false }: { paymentsOnly?: boolean }) {
             o.customer,
             money(orderTotal(o)),
             o.payment,
-            <Badge>{o.paid ? "Paid" : "Unpaid"}</Badge>,
+            <Badge>{orderPaymentLabel(o)}</Badge>,
             <div className="table-buttons">
-              {o.billed ? (
+              {o.pos ? (
+                <button onClick={() => go("/admin/pos-orders?order=" + o.id)}>Open POS order</button>
+              ) : o.billed ? (
                 <button onClick={() => setInvoice(o.id)}>View Invoice</button>
               ) : (
                 !paymentsOnly && (
@@ -1712,7 +1847,7 @@ function Billing({ paymentsOnly = false }: { paymentsOnly?: boolean }) {
                   </button>
                 )
               )}
-              {!o.paid && <button onClick={() => setPayment(o)}>Record Payment</button>}
+              {!o.pos && !o.paid && <button onClick={() => setPayment(o)}>Record Payment</button>}
             </div>,
           ],
         }))}
@@ -1769,7 +1904,7 @@ function Purchases() {
   const suppliers = getRows(records, "suppliers");
   const purchases = records.purchases ?? [];
   const found = purchases.find((p) => p.id === view);
-  function receive(e: FormEvent<HTMLFormElement>) {
+  async function receive(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
     const data = new FormData(e.currentTarget);
     if (lines.some((l) => !stock.some((s) => s.id === l.item) || l.quantity <= 0 || l.cost <= 0)) {
@@ -1797,7 +1932,7 @@ function Purchases() {
       Reference: id,
       Date: date,
     }));
-    setRecords({
+    const saved = await setRecords({
       ...records,
       stock: nextStock,
       purchases: [
@@ -1813,6 +1948,7 @@ function Purchases() {
       ],
       movements: [...movements, ...getRows(records, "movements")],
     });
+    if (saved === false) return;
     setOpen(false);
     tell("Purchase received and stock updated.");
   }
@@ -2289,7 +2425,7 @@ function PeopleData({ kind }: { kind: string }) {
             }}
           >
             <p>{target.email}</p>
-            {(["Customer", "Admin", "Chef", "Waiter"] as const).map((r) => (
+            {(["Customer", "Admin", "Manager", "Cashier", "Chef", "Waiter"] as const).map((r) => (
               <label className="check-field" key={r}>
                 <input
                   type="checkbox"
@@ -2425,7 +2561,7 @@ export function Workspace({
   role,
   section,
 }: {
-  role: "Admin" | "Chef" | "Waiter";
+  role: WorkspaceRole;
   section: string;
 }) {
   const { account, orders, records, go, signOut } = useApp();
@@ -2480,6 +2616,14 @@ export function Workspace({
     switch (section) {
       case "dashboard":
         return <Dashboard />;
+      case "pos":
+        return <Terminal />;
+      case "pos-orders":
+        return <PosOrders />;
+      case "pos-register":
+        return <PosRegister />;
+      case "pos-reports":
+        return <PosReports />;
       case "menu":
         return <MenuManager readOnly={role === "Chef"} />;
       case "kitchen":
@@ -2661,7 +2805,7 @@ export function Workspace({
                   {pending > 0 && (
                     <button
                       onClick={() =>
-                        navigate(rolePath + "/" + (role === "Chef" ? "kitchen" : "orders"))
+                        navigate(rolePath + "/" + (role === "Chef" ? "kitchen" : role === "Cashier" || role === "Manager" ? "pos-orders" : "orders"))
                       }
                     >
                       {pending} pending {pending === 1 ? "order" : "orders"}
@@ -2717,7 +2861,7 @@ export function Workspace({
               {subtitles[section] && <p>{subtitles[section]}</p>}
             </div>
           </div>
-          <div key={section}>{content()}</div>
+          <Suspense key={section} fallback={<p role="status">Loading workspace…</p>}>{content()}</Suspense>
         </main>
       </div>
     </div>

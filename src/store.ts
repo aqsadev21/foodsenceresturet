@@ -1,4 +1,5 @@
 import { createContext, useContext } from "react";
+import type { PosCommand, PosResult } from "../functions/posModel";
 import type { Account, Dish, Line, Order, Reservation, Review, Role, Status } from "./data";
 
 export type Session = { email: string; role: Role };
@@ -11,6 +12,9 @@ export type State = {
   account: Account | undefined;
   session: Session | null;
   firebase: boolean;
+  uid: string;
+  menuReady: boolean;
+  posAction: (command: PosCommand, commandId?: string) => Promise<PosResult>;
   signIn: (account: Account, role: Role, remember: boolean, destination?: string) => void;
   signOut: () => void;
   accounts: Account[];
@@ -23,7 +27,7 @@ export type State = {
   reservations: Reservation[];
   setReservations: (reservations: Reservation[]) => void | Promise<boolean>;
   reviews: Review[];
-  setReviews: (reviews: Review[]) => void;
+  setReviews: (reviews: Review[]) => void | Promise<boolean>;
   cart: Line[];
   setCart: (cart: Line[]) => void;
   favorites: string[];
@@ -31,7 +35,7 @@ export type State = {
   table: string;
   setTable: (table: string) => void;
   records: Record<string, RecordRow[]>;
-  setRecords: (records: Record<string, RecordRow[]>) => void;
+  setRecords: (records: Record<string, RecordRow[]>) => void | Promise<boolean>;
 };
 export const AppContext = createContext<State | null>(null);
 export function useApp() {
@@ -44,5 +48,7 @@ export const homeFor = (role: Role) =>
     Admin: "/admin/dashboard",
     Chef: "/chef/kitchen",
     Waiter: "/waiter/tables",
+    Cashier: "/cashier/pos",
+    Manager: "/manager/pos-reports",
     Customer: "/customer/home",
   })[role];

@@ -1,6 +1,6 @@
 import { useState } from "react";
 import type { FormEvent, ReactNode } from "react";
-import { categories, demoAccounts, money } from "./data";
+import { categories, categoryLabel, demoAccounts, matchesMenuCategory, money } from "./data";
 import type { Account, Dish, Role } from "./data";
 import { homeFor, useApp } from "./store";
 import { Empty, Icon, Logo } from "./ui";
@@ -12,6 +12,7 @@ export const categoryIcons: Record<string, IconName> = {
   Burgers: "burger",
   Pizza: "pizza",
   Karahi: "chef",
+  "Chinese Food": "rice",
 };
 const publicLinks = [
   ["Home", "/"],
@@ -24,6 +25,8 @@ const publicLinks = [
 
 export function PublicHeader({ landing = false }: { landing?: boolean }) {
   const { path, session, go, cart } = useApp();
+  const accountPath = session ? homeFor(session.role) : "/login";
+  const accountLabel = session ? "My workspace" : "Log in";
   const [open, setOpen] = useState(false);
   const count = cart.reduce((sum, line) => sum + line.quantity, 0);
   return (
@@ -43,6 +46,9 @@ export function PublicHeader({ landing = false }: { landing?: boolean }) {
               {label}
             </a>
           ))}
+          <a className="nav-account-mobile" href={"#" + accountPath} onClick={() => setOpen(false)}>
+            {accountLabel}
+          </a>
         </nav>
         <div className="nav-actions">
           <button
@@ -53,8 +59,8 @@ export function PublicHeader({ landing = false }: { landing?: boolean }) {
             <Icon name="bag" size={19} />
             {count > 0 && <b>{count}</b>}
           </button>
-          <a className="nav-login" href={"#" + (session ? homeFor(session.role) : "/login")}>
-            {session ? "My workspace" : "Log in"}
+          <a className="nav-login" href={"#" + accountPath}>
+            {accountLabel}
           </a>
           {!session && (
             <a className="btn solid nav-register" href="#/register">
@@ -138,7 +144,7 @@ export function DishCard({ dish }: { dish: Dish }) {
       </div>
       <div className="dish-content">
         <div className="dish-meta">
-          <span>{dish.category}</span>
+          <span>{categoryLabel(dish.category)}</span>
           <span>
             <Icon name="star" size={14} />
             {dish.rating.toFixed(1)}
@@ -173,7 +179,7 @@ export function Landing() {
   const { menu, reviews } = useApp();
   const [category, setCategory] = useState("All dishes");
   const selected = menu
-    .filter((d) => d.available && (category === "All dishes" || d.category === category))
+    .filter((d) => d.available && (category === "All dishes" || matchesMenuCategory(category, d.category)))
     .slice(0, 4);
   return (
     <div className="public-page landing">
@@ -252,7 +258,7 @@ export function Landing() {
           <div className="category-row" aria-label="Featured dish categories">
             {[
               "All dishes",
-              ...categories.filter((c) => menu.some((d) => d.category === c && d.available)),
+              ...categories.filter((c) => menu.some((d) => d.available && matchesMenuCategory(c, d.category))),
             ].map((c) => (
               <button
                 key={c}
@@ -261,7 +267,7 @@ export function Landing() {
                 onClick={() => setCategory(c)}
               >
                 <Icon name={categoryIcons[c] || "grid"} size={17} />
-                {c}
+                {categoryLabel(c)}
               </button>
             ))}
           </div>

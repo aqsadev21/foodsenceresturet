@@ -263,6 +263,10 @@
   color: var(--muted);
   text-transform: capitalize;
 }
+.reservation-preferences dd {
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
 .empty {
   display: grid;
   justify-items: center;
@@ -2303,20 +2307,24 @@
 .qr-poster small {
   color: #ecd3d6;
 }
-.qr-placeholder {
-  display: grid;
-  justify-items: center;
-  gap: 6px;
-  background: white;
-  color: #38181f;
-  padding: 13px;
+.table-qr {
+  display: block;
+  width: 180px;
+  max-width: 100%;
+  height: auto;
   border-radius: 9px;
   margin: 12px 0;
 }
-.qr-placeholder span {
-  font-size: 9px;
-  letter-spacing: 0.12em;
-  font-weight: 700;
+.public-nav nav .nav-account-mobile {
+  display: none;
+}
+@media (max-width: 360px) {
+  .public-nav .nav-login {
+    display: none;
+  }
+  .public-nav nav .nav-account-mobile {
+    display: inline-flex;
+  }
 }
 
 @media (max-width: 1100px) {
